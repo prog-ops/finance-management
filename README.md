@@ -6,13 +6,16 @@ Runs on **Windows** and **macOS**. All UI text is in English. Default currency i
 
 ## Features
 
-- Income, expense, and transfer tracking
+- Income, expense, and transfer tracking (add / edit / delete)
+- Transaction search and filters (date range, kind, account, category, note)
 - Multiple accounts (Cash, Bank, E-Wallet, Investment, Other)
 - Categories
 - Monthly budgets with overspend warnings
 - Recurring transactions (daily / weekly / monthly / yearly)
-- Dashboard + bar charts (last 6 months)
-- CSV export and PDF monthly report
+- Dashboard + bar charts
+- Custom report period (income/expense by category)
+- CSV export (all or filtered) and multi-page PDF period reports
+- Database backup + versioned SQLite migrations
 - Local SQLite database (no cloud)
 
 ## Requirements

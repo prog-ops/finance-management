@@ -103,6 +103,14 @@ impl TxKind {
             _ => Self::Expense,
         }
     }
+
+    pub fn matches_category_kind(self, kind: CategoryKind) -> bool {
+        match self {
+            Self::Income => kind == CategoryKind::Income,
+            Self::Expense => kind == CategoryKind::Expense,
+            Self::Transfer => true,
+        }
+    }
 }
 
 impl std::fmt::Display for TxKind {
@@ -195,6 +203,19 @@ fn format_balance_short(amount: i64) -> String {
     crate::util::format_idr(amount)
 }
 
+/// Sentinel used in filter pick-lists for "any account".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountFilterOption {
+    pub id: Option<i64>,
+    pub label: String,
+}
+
+impl std::fmt::Display for AccountFilterOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Category {
     pub id: i64,
@@ -216,6 +237,18 @@ impl std::fmt::Display for Category {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryFilterOption {
+    pub id: Option<i64>,
+    pub label: String,
+}
+
+impl std::fmt::Display for CategoryFilterOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label)
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct Transaction {
@@ -232,6 +265,33 @@ pub struct Transaction {
     pub to_account_name: Option<String>,
 }
 
+impl Transaction {
+    pub fn list_label(&self) -> String {
+        let dest = if self.kind == TxKind::Transfer {
+            self.to_account_name
+                .as_deref()
+                .map(|n| format!(" → {n}"))
+                .unwrap_or_default()
+        } else {
+            format!(" / {}", self.category_name)
+        };
+        let note = if self.note.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", crate::util::truncate_chars(&self.note, 40))
+        };
+        format!(
+            "{}  {}  {}{}  {}{}",
+            self.date,
+            self.kind,
+            self.account_name,
+            dest,
+            crate::util::format_idr(self.amount),
+            note
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct Budget {
@@ -241,6 +301,16 @@ pub struct Budget {
     pub limit_amount: i64,
     pub category_name: String,
     pub spent: i64,
+}
+
+impl Budget {
+    pub fn remaining(&self) -> i64 {
+        self.limit_amount - self.spent
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.spent > self.limit_amount
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -258,7 +328,7 @@ pub struct Recurring {
     pub category_name: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MonthSummary {
     pub income: i64,
     pub expense: i64,
@@ -268,10 +338,72 @@ impl MonthSummary {
     pub fn net(&self) -> i64 {
         self.income - self.expense
     }
+
+    pub fn add_income(&mut self, amount: i64) {
+        self.income = self.income.saturating_add(amount);
+    }
+
+    pub fn add_expense(&mut self, amount: i64) {
+        self.expense = self.expense.saturating_add(amount);
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CategorySpend {
     pub name: String,
     pub amount: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub at: String,
+    pub action: String,
+    pub entity: String,
+    pub entity_id: Option<i64>,
+    pub detail: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frequency_monthly_advances() {
+        let d = NaiveDate::from_ymd_opt(2026, 1, 31).unwrap();
+        let n = Frequency::Monthly.advance(d);
+        assert_eq!(n, NaiveDate::from_ymd_opt(2026, 2, 28).unwrap());
+    }
+
+    #[test]
+    fn tx_kind_category_match() {
+        assert!(TxKind::Income.matches_category_kind(CategoryKind::Income));
+        assert!(!TxKind::Income.matches_category_kind(CategoryKind::Expense));
+        assert!(TxKind::Transfer.matches_category_kind(CategoryKind::Expense));
+    }
+
+    #[test]
+    fn budget_over_flag() {
+        let b = Budget {
+            id: 1,
+            category_id: 1,
+            year_month: "2026-01".into(),
+            limit_amount: 100,
+            category_name: "Food".into(),
+            spent: 150,
+        };
+        assert!(b.is_over());
+        assert_eq!(b.remaining(), -50);
+    }
+
+    #[test]
+    fn month_summary_net() {
+        let mut s = MonthSummary {
+            income: 100,
+            expense: 40,
+        };
+        assert_eq!(s.net(), 60);
+        s.add_expense(10);
+        assert_eq!(s.expense, 50);
+    }
 }

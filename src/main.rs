@@ -1,13 +1,8 @@
 // Mine — Entry point: Personal Finance Manager (iced + Windows XP style)
 
 mod app;
-mod chart;
-mod db;
-mod export;
-mod models;
-mod theme;
-mod util;
 
+use finance_manager::theme;
 use iced::{Font, Size, window};
 
 fn main() -> iced::Result {

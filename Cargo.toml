@@ -7,6 +7,14 @@ description = "Personal finance manager with a Windows XP-inspired UI"
 license = "MIT"
 readme = "README.md"
 
+[lib]
+name = "finance_manager"
+path = "src/lib.rs"
+
+[[bin]]
+name = "finance_manager"
+path = "src/main.rs"
+
 [dependencies]
 iced = { version = "0.14", features = ["canvas", "tokio", "image"] }
 rusqlite = { version = "0.43", features = ["bundled"] }

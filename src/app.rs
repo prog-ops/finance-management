@@ -1,20 +1,24 @@
 // Mine — Application state, update, and Windows XP views
 
-use chrono::{Local, NaiveDate};
+use chrono::Local;
 use iced::widget::{
     button, column, container, pick_list, row, scrollable, text, text_input, Space,
 };
 use iced::{Alignment, Element, Fill, Task};
 
-use crate::chart::BarChart;
-use crate::db::Database;
-use crate::export;
-use crate::models::*;
-use crate::theme::{
+use finance_manager::chart::BarChart;
+use finance_manager::db::Database;
+use finance_manager::export;
+use finance_manager::filter::{period_status_line, KindFilter, ReportPeriod, TxFilter};
+use finance_manager::models::*;
+use finance_manager::theme::{
     face_container, inset_panel, label_text, section_header, title_bar, title_text, white_panel,
     xp_button, xp_input, xp_tab, XP_DANGER, XP_SUCCESS, XP_TEXT,
 };
-use crate::util::{current_year_month, format_idr, parse_amount};
+use finance_manager::util::{current_year_month, format_idr, today_iso};
+use finance_manager::validation::{
+    validate_account, validate_budget, validate_category, validate_recurring, validate_transaction,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -66,10 +70,11 @@ pub struct App {
     recurring: Vec<Recurring>,
     summary: MonthSummary,
     by_category: Vec<CategorySpend>,
+    income_by_category: Vec<CategorySpend>,
     monthly: Vec<(String, MonthSummary)>,
     total_balance: i64,
 
-    // forms
+    // transaction form
     tx_amount: String,
     tx_note: String,
     tx_date: String,
@@ -77,7 +82,18 @@ pub struct App {
     tx_account: Option<Account>,
     tx_category: Option<Category>,
     tx_to_account: Option<Account>,
+    editing_tx: Option<i64>,
 
+    // transaction filters
+    filter_from: String,
+    filter_to: String,
+    filter_note: String,
+    filter_kind: KindFilter,
+    filter_account: Option<AccountFilterOption>,
+    filter_category: Option<CategoryFilterOption>,
+    active_filter: TxFilter,
+
+    // accounts / categories / budgets / recurring forms
     acc_name: String,
     acc_notes: String,
     acc_opening: String,
@@ -99,6 +115,13 @@ pub struct App {
     rec_freq: Frequency,
     rec_account: Option<Account>,
     rec_category: Option<Category>,
+
+    // reports / export period
+    report_from: String,
+    report_to: String,
+    report_period: ReportPeriod,
+    export_from: String,
+    export_to: String,
 }
 
 #[derive(Debug, Clone)]
@@ -114,8 +137,20 @@ pub enum Message {
     TxAccountSelected(Account),
     TxCategorySelected(Category),
     TxToAccountSelected(Account),
-    AddTransaction,
+    SaveTransaction,
+    EditTransaction(i64),
+    CancelEditTransaction,
     DeleteTransaction(i64),
+
+    // filters
+    FilterFromChanged(String),
+    FilterToChanged(String),
+    FilterNoteChanged(String),
+    FilterKindSelected(KindFilter),
+    FilterAccountSelected(AccountFilterOption),
+    FilterCategorySelected(CategoryFilterOption),
+    ApplyFilter,
+    ClearFilter,
 
     // accounts
     AccNameChanged(String),
@@ -155,14 +190,26 @@ pub enum Message {
     DeleteRecurring(i64),
     ProcessRecurring,
 
+    // reports
+    ReportFromChanged(String),
+    ReportToChanged(String),
+    ApplyReportPeriod,
+    ResetReportPeriod,
+
     // export
+    ExportFromChanged(String),
+    ExportToChanged(String),
     ExportCsv,
     ExportPdf,
+    ExportCsvFiltered,
+    ExportPdfPeriod,
+    BackupDatabase,
 }
 
 impl App {
     pub fn new() -> (Self, Task<Message>) {
         let db = Database::open_default().expect("Failed to open database");
+        let period = ReportPeriod::current_month();
         let mut app = Self {
             db,
             tab: Tab::Dashboard,
@@ -174,15 +221,24 @@ impl App {
             recurring: vec![],
             summary: MonthSummary::default(),
             by_category: vec![],
+            income_by_category: vec![],
             monthly: vec![],
             total_balance: 0,
             tx_amount: String::new(),
             tx_note: String::new(),
-            tx_date: Local::now().date_naive().to_string(),
+            tx_date: today_iso(),
             tx_kind: TxKind::Expense,
             tx_account: None,
             tx_category: None,
             tx_to_account: None,
+            editing_tx: None,
+            filter_from: String::new(),
+            filter_to: String::new(),
+            filter_note: String::new(),
+            filter_kind: KindFilter::All,
+            filter_account: None,
+            filter_category: None,
+            active_filter: TxFilter::new(),
             acc_name: String::new(),
             acc_notes: String::new(),
             acc_opening: "0".into(),
@@ -196,11 +252,16 @@ impl App {
             budget_month: current_year_month(),
             rec_amount: String::new(),
             rec_note: String::new(),
-            rec_date: Local::now().date_naive().to_string(),
+            rec_date: today_iso(),
             rec_kind: TxKind::Expense,
             rec_freq: Frequency::Monthly,
             rec_account: None,
             rec_category: None,
+            report_from: period.from.to_string(),
+            report_to: period.to.to_string(),
+            report_period: period.clone(),
+            export_from: period.from.to_string(),
+            export_to: period.to.to_string(),
         };
 
         match app.db.process_due_recurring() {
@@ -214,16 +275,63 @@ impl App {
         (app, Task::none())
     }
 
+    fn account_filter_options(&self) -> Vec<AccountFilterOption> {
+        let mut opts = vec![AccountFilterOption {
+            id: None,
+            label: "All accounts".into(),
+        }];
+        for a in &self.accounts {
+            opts.push(AccountFilterOption {
+                id: Some(a.id),
+                label: a.name.clone(),
+            });
+        }
+        opts
+    }
+
+    fn category_filter_options(&self) -> Vec<CategoryFilterOption> {
+        let mut opts = vec![CategoryFilterOption {
+            id: None,
+            label: "All categories".into(),
+        }];
+        for c in &self.categories {
+            opts.push(CategoryFilterOption {
+                id: Some(c.id),
+                label: format!("{} [{}]", c.name, c.kind),
+            });
+        }
+        opts
+    }
+
     fn reload(&mut self) {
-        let ym = current_year_month();
         self.accounts = self.db.list_accounts().unwrap_or_default();
         self.categories = self.db.list_categories().unwrap_or_default();
-        self.transactions = self.db.list_transactions(200).unwrap_or_default();
+        self.active_filter.limit = 500;
+        self.transactions = self
+            .db
+            .list_transactions_filtered(&self.active_filter)
+            .unwrap_or_default();
         self.budgets = self.db.list_budgets(&self.budget_month).unwrap_or_default();
         self.recurring = self.db.list_recurring().unwrap_or_default();
-        self.summary = self.db.month_summary(&ym).unwrap_or_default();
-        self.by_category = self.db.expense_by_category(&ym).unwrap_or_default();
-        self.monthly = self.db.monthly_totals(6).unwrap_or_default();
+        self.summary = self
+            .db
+            .period_summary(&self.report_period)
+            .unwrap_or_default();
+        self.by_category = self
+            .db
+            .expense_by_category_period(&self.report_period)
+            .unwrap_or_default();
+        self.income_by_category = self
+            .db
+            .income_by_category_period(&self.report_period)
+            .unwrap_or_default();
+        self.monthly = self
+            .db
+            .monthly_totals_for_period(&self.report_period)
+            .unwrap_or_else(|_| self.db.monthly_totals(6).unwrap_or_default());
+        if self.monthly.is_empty() {
+            self.monthly = self.db.monthly_totals(6).unwrap_or_default();
+        }
         self.total_balance = self.db.total_balance().unwrap_or(0);
 
         if self.tx_account.is_none() {
@@ -253,6 +361,27 @@ impl App {
                 .find(|c| c.kind == CategoryKind::Expense)
                 .cloned();
         }
+        if self.filter_account.is_none() {
+            self.filter_account = self.account_filter_options().first().cloned();
+        }
+        if self.filter_category.is_none() {
+            self.filter_category = self.category_filter_options().first().cloned();
+        }
+    }
+
+    fn clear_tx_form(&mut self) {
+        self.tx_amount.clear();
+        self.tx_note.clear();
+        self.tx_date = today_iso();
+        self.editing_tx = None;
+    }
+
+    fn transfer_category_id(&self) -> Option<i64> {
+        self.categories
+            .iter()
+            .find(|c| c.name == "Transfer")
+            .map(|c| c.id)
+            .or_else(|| self.categories.first().map(|c| c.id))
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -272,12 +401,10 @@ impl App {
                     self.tx_category = self
                         .categories
                         .iter()
-                        .find(|c| {
-                            matches!(
-                                (k, c.kind),
-                                (TxKind::Income, CategoryKind::Income)
-                                    | (TxKind::Expense, CategoryKind::Expense)
-                            )
+                        .find(|c| match (k, c.kind) {
+                            (TxKind::Income, CategoryKind::Income)
+                            | (TxKind::Expense, CategoryKind::Expense) => true,
+                            _ => false,
                         })
                         .cloned();
                 }
@@ -285,74 +412,129 @@ impl App {
             Message::TxAccountSelected(a) => self.tx_account = Some(a),
             Message::TxCategorySelected(c) => self.tx_category = Some(c),
             Message::TxToAccountSelected(a) => self.tx_to_account = Some(a),
-            Message::AddTransaction => {
-                let amount = match parse_amount(&self.tx_amount) {
-                    Some(a) if a > 0 => a,
-                    _ => {
-                        self.status = "Enter a valid amount.".into();
-                        return Task::none();
-                    }
-                };
-                let date = match NaiveDate::parse_from_str(&self.tx_date, "%Y-%m-%d") {
-                    Ok(d) => d,
-                    Err(_) => {
-                        self.status = "Date must be YYYY-MM-DD.".into();
-                        return Task::none();
-                    }
-                };
-                let Some(account) = self.tx_account.clone() else {
-                    self.status = "Select an account.".into();
+            Message::SaveTransaction => {
+                let validated = validate_transaction(
+                    &self.tx_amount,
+                    &self.tx_date,
+                    &self.tx_note,
+                    self.tx_kind,
+                    self.tx_account.as_ref().map(|a| a.id),
+                    self.tx_category.as_ref().map(|c| c.id),
+                    self.tx_to_account.as_ref().map(|a| a.id),
+                    self.transfer_category_id(),
+                );
+                let Ok(tx) = validated else {
+                    self.status = validated.unwrap_err().user_message();
                     return Task::none();
-                };
-                let category = if self.tx_kind == TxKind::Transfer {
-                    self.categories
-                        .iter()
-                        .find(|c| c.name == "Transfer")
-                        .cloned()
-                        .or_else(|| self.categories.first().cloned())
-                } else {
-                    self.tx_category.clone()
-                };
-                let Some(category) = category else {
-                    self.status = "Select a category.".into();
-                    return Task::none();
-                };
-                let to_id = if self.tx_kind == TxKind::Transfer {
-                    match &self.tx_to_account {
-                        Some(a) if a.id != account.id => Some(a.id),
-                        _ => {
-                            self.status = "Select a different destination account.".into();
-                            return Task::none();
-                        }
-                    }
-                } else {
-                    None
                 };
 
-                match self.db.add_transaction(
-                    account.id,
-                    category.id,
-                    amount,
-                    self.tx_kind,
-                    to_id,
-                    date,
-                    &self.tx_note,
-                ) {
+                let result = if let Some(id) = self.editing_tx {
+                    self.db.update_transaction(
+                        id,
+                        tx.account_id,
+                        tx.category_id,
+                        tx.amount,
+                        tx.kind,
+                        tx.to_account_id,
+                        tx.date,
+                        &tx.note,
+                    )
+                } else {
+                    self.db
+                        .add_transaction(
+                            tx.account_id,
+                            tx.category_id,
+                            tx.amount,
+                            tx.kind,
+                            tx.to_account_id,
+                            tx.date,
+                            &tx.note,
+                        )
+                        .map(|_| ())
+                };
+
+                match result {
                     Ok(()) => {
-                        self.tx_amount.clear();
-                        self.tx_note.clear();
-                        self.status = "Transaction saved.".into();
+                        let msg = if self.editing_tx.is_some() {
+                            "Transaction updated."
+                        } else {
+                            "Transaction saved."
+                        };
+                        self.clear_tx_form();
+                        self.status = msg.into();
                         self.reload();
                     }
                     Err(e) => self.status = format!("Error: {e}"),
                 }
             }
+            Message::EditTransaction(id) => {
+                if let Some(t) = self.transactions.iter().find(|t| t.id == id).cloned() {
+                    self.editing_tx = Some(id);
+                    self.tx_amount = t.amount.to_string();
+                    self.tx_note = t.note.clone();
+                    self.tx_date = t.date.to_string();
+                    self.tx_kind = t.kind;
+                    self.tx_account = self.accounts.iter().find(|a| a.id == t.account_id).cloned();
+                    self.tx_category = self
+                        .categories
+                        .iter()
+                        .find(|c| c.id == t.category_id)
+                        .cloned();
+                    self.tx_to_account = t
+                        .to_account_id
+                        .and_then(|id| self.accounts.iter().find(|a| a.id == id).cloned());
+                    self.status = format!("Editing transaction #{id}.");
+                }
+            }
+            Message::CancelEditTransaction => {
+                self.clear_tx_form();
+                self.status = "Edit cancelled.".into();
+            }
             Message::DeleteTransaction(id) => match self.db.delete_transaction(id) {
                 Ok(()) => {
+                    if self.editing_tx == Some(id) {
+                        self.clear_tx_form();
+                    }
                     self.status = "Transaction deleted.".into();
                     self.reload();
                 }
                 Err(e) => self.status = format!("Error: {e}"),
+            },
+
+            Message::FilterFromChanged(v) => self.filter_from = v,
+            Message::FilterToChanged(v) => self.filter_to = v,
+            Message::FilterNoteChanged(v) => self.filter_note = v,
+            Message::FilterKindSelected(k) => self.filter_kind = k,
+            Message::FilterAccountSelected(a) => self.filter_account = Some(a),
+            Message::FilterCategorySelected(c) => self.filter_category = Some(c),
+            Message::ApplyFilter => {
+                match TxFilter::from_ui(
+                    &self.filter_from,
+                    &self.filter_to,
+                    self.filter_kind.to_tx_kind(),
+                    self.filter_account.as_ref().and_then(|a| a.id),
+                    self.filter_category.as_ref().and_then(|c| c.id),
+                    &self.filter_note,
+                    500,
+                ) {
+                    Ok(f) => {
+                        self.active_filter = f;
+                        self.reload();
+                        self.status = format!("Filter: {}", self.active_filter.summary_label());
+                    }
+                    Err(e) => self.status = e.user_message(),
+                }
+            }
+            Message::ClearFilter => {
+                self.filter_from.clear();
+                self.filter_to.clear();
+                self.filter_note.clear();
+                self.filter_kind = KindFilter::All;
+                self.filter_account = self.account_filter_options().first().cloned();
+                self.filter_category = self.category_filter_options().first().cloned();
+                self.active_filter = TxFilter::new();
+                self.reload();
+                self.status = "Filters cleared.".into();
             },
 
             Message::AccNameChanged(v) => self.acc_name = v,
@@ -360,26 +542,29 @@ impl App {
             Message::AccOpeningChanged(v) => self.acc_opening = v,
             Message::AccTypeSelected(t) => self.acc_type = t,
             Message::SaveAccount => {
-                if self.acc_name.trim().is_empty() {
-                    self.status = "Account name is required.".into();
+                let validated =
+                    validate_account(&self.acc_name, &self.acc_opening, &self.acc_notes);
+                let Ok(acc) = validated else {
+                    self.status = validated.unwrap_err().user_message();
                     return Task::none();
-                }
-                let opening = parse_amount(&self.acc_opening).unwrap_or(0);
+                };
                 let result = if let Some(id) = self.editing_account {
                     self.db.update_account(
                         id,
-                        self.acc_name.trim(),
+                        &acc.name,
                         self.acc_type,
-                        opening,
-                        &self.acc_notes,
+                        acc.opening_balance,
+                        &acc.notes,
                     )
                 } else {
-                    self.db.add_account(
-                        self.acc_name.trim(),
-                        self.acc_type,
-                        opening,
-                        &self.acc_notes,
-                    )
+                    self.db
+                        .add_account(
+                            &acc.name,
+                            self.acc_type,
+                            acc.opening_balance,
+                            &acc.notes,
+                        )
+                        .map(|_| ())
                 };
                 match result {
                     Ok(()) => {
@@ -419,15 +604,15 @@ impl App {
             Message::CatNameChanged(v) => self.cat_name = v,
             Message::CatKindSelected(k) => self.cat_kind = k,
             Message::SaveCategory => {
-                if self.cat_name.trim().is_empty() {
-                    self.status = "Category name is required.".into();
+                let validated = validate_category(&self.cat_name, self.cat_kind);
+                let Ok(cat) = validated else {
+                    self.status = validated.unwrap_err().user_message();
                     return Task::none();
-                }
+                };
                 let result = if let Some(id) = self.editing_category {
-                    self.db
-                        .update_category(id, self.cat_name.trim(), self.cat_kind)
+                    self.db.update_category(id, &cat.name, cat.kind)
                 } else {
-                    self.db.add_category(self.cat_name.trim(), self.cat_kind)
+                    self.db.add_category(&cat.name, cat.kind).map(|_| ())
                 };
                 match result {
                     Ok(()) => {
@@ -456,8 +641,7 @@ impl App {
                     self.reload();
                 }
                 Err(e) => {
-                    self.status =
-                        format!("Cannot delete (in use?): {e}");
+                    self.status = format!("Cannot delete (in use?): {e}");
                 }
             },
 
@@ -468,23 +652,22 @@ impl App {
                 self.budgets = self.db.list_budgets(&self.budget_month).unwrap_or_default();
             }
             Message::SaveBudget => {
-                let amount = match parse_amount(&self.budget_amount) {
-                    Some(a) if a > 0 => a,
-                    _ => {
-                        self.status = "Enter a valid budget limit.".into();
-                        return Task::none();
-                    }
-                };
-                let Some(cat) = self.budget_category.clone() else {
-                    self.status = "Select a category.".into();
+                let validated = validate_budget(
+                    self.budget_category.as_ref().map(|c| c.id),
+                    &self.budget_month,
+                    &self.budget_amount,
+                );
+                let Ok(b) = validated else {
+                    self.status = validated.unwrap_err().user_message();
                     return Task::none();
                 };
                 match self
                     .db
-                    .upsert_budget(cat.id, &self.budget_month, amount)
+                    .upsert_budget(b.category_id, &b.year_month, b.limit_amount)
                 {
                     Ok(()) => {
                         self.budget_amount.clear();
+                        self.budget_month = b.year_month;
                         self.status = "Budget saved.".into();
                         self.reload();
                     }
@@ -507,38 +690,29 @@ impl App {
             Message::RecAccountSelected(a) => self.rec_account = Some(a),
             Message::RecCategorySelected(c) => self.rec_category = Some(c),
             Message::AddRecurring => {
-                let amount = match parse_amount(&self.rec_amount) {
-                    Some(a) if a > 0 => a,
-                    _ => {
-                        self.status = "Enter a valid amount.".into();
-                        return Task::none();
-                    }
-                };
-                let date = match NaiveDate::parse_from_str(&self.rec_date, "%Y-%m-%d") {
-                    Ok(d) => d,
-                    Err(_) => {
-                        self.status = "Date must be YYYY-MM-DD.".into();
-                        return Task::none();
-                    }
-                };
-                let Some(account) = self.rec_account.clone() else {
-                    self.status = "Select an account.".into();
-                    return Task::none();
-                };
-                let Some(category) = self.rec_category.clone() else {
-                    self.status = "Select a category.".into();
+                let validated = validate_recurring(
+                    &self.rec_amount,
+                    &self.rec_date,
+                    &self.rec_note,
+                    self.rec_kind,
+                    self.rec_freq,
+                    self.rec_account.as_ref().map(|a| a.id),
+                    self.rec_category.as_ref().map(|c| c.id),
+                );
+                let Ok(r) = validated else {
+                    self.status = validated.unwrap_err().user_message();
                     return Task::none();
                 };
                 match self.db.add_recurring(
-                    account.id,
-                    category.id,
-                    amount,
-                    self.rec_kind,
-                    self.rec_freq,
-                    date,
-                    &self.rec_note,
+                    r.account_id,
+                    r.category_id,
+                    r.amount,
+                    r.kind,
+                    r.frequency,
+                    r.next_date,
+                    &r.note,
                 ) {
-                    Ok(()) => {
+                    Ok(_) => {
                         self.rec_amount.clear();
                         self.rec_note.clear();
                         self.status = "Recurring rule added.".into();
@@ -570,6 +744,29 @@ impl App {
                 Err(e) => self.status = format!("Error: {e}"),
             },
 
+            Message::ReportFromChanged(v) => self.report_from = v,
+            Message::ReportToChanged(v) => self.report_to = v,
+            Message::ApplyReportPeriod => {
+                match ReportPeriod::from_raw(&self.report_from, &self.report_to) {
+                    Ok(p) => {
+                        self.report_period = p;
+                        self.reload();
+                        self.status = period_status_line(&self.report_period, &self.summary);
+                    }
+                    Err(e) => self.status = e.user_message(),
+                }
+            }
+            Message::ResetReportPeriod => {
+                let p = ReportPeriod::current_month();
+                self.report_from = p.from.to_string();
+                self.report_to = p.to.to_string();
+                self.report_period = p;
+                self.reload();
+                self.status = "Report period reset to current month.".into();
+            }
+
+            Message::ExportFromChanged(v) => self.export_from = v,
+            Message::ExportToChanged(v) => self.export_to = v,
             Message::ExportCsv => {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_title("Export CSV")
@@ -578,11 +775,36 @@ impl App {
                     .save_file()
                 {
                     match self.db.export_transactions_csv(&path) {
-                        Ok(n) => {
-                            self.status = format!("Exported {n} transactions to CSV.");
-                        }
+                        Ok(n) => self.status = format!("Exported {n} transactions to CSV."),
                         Err(e) => self.status = format!("CSV export failed: {e}"),
                     }
+                }
+            }
+            Message::ExportCsvFiltered => {
+                match ReportPeriod::from_raw(&self.export_from, &self.export_to) {
+                    Ok(period) => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Export Filtered CSV")
+                            .set_file_name("transactions-filtered.csv")
+                            .add_filter("CSV", &["csv"])
+                            .save_file()
+                        {
+                            match export::export_csv_filtered(
+                                &self.db,
+                                &path,
+                                &export::filter_for_period(&period),
+                            ) {
+                                Ok(n) => {
+                                    self.status = format!(
+                                        "Exported {n} transactions ({}) to CSV.",
+                                        period.label()
+                                    );
+                                }
+                                Err(e) => self.status = format!("CSV export failed: {e}"),
+                            }
+                        }
+                    }
+                    Err(e) => self.status = e.user_message(),
                 }
             }
             Message::ExportPdf => {
@@ -595,6 +817,43 @@ impl App {
                     match export::export_monthly_pdf(&self.db, &path) {
                         Ok(()) => self.status = "PDF report exported.".into(),
                         Err(e) => self.status = format!("PDF export failed: {e}"),
+                    }
+                }
+            }
+            Message::ExportPdfPeriod => {
+                match ReportPeriod::from_raw(&self.export_from, &self.export_to) {
+                    Ok(period) => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Export Period PDF")
+                            .set_file_name("finance-period-report.pdf")
+                            .add_filter("PDF", &["pdf"])
+                            .save_file()
+                        {
+                            match export::export_period_pdf(&self.db, &path, &period) {
+                                Ok(()) => {
+                                    self.status =
+                                        format!("PDF exported for {}.", period.label());
+                                }
+                                Err(e) => self.status = format!("PDF export failed: {e}"),
+                            }
+                        }
+                    }
+                    Err(e) => self.status = e.user_message(),
+                }
+            }
+            Message::BackupDatabase => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Backup Database")
+                    .set_file_name(format!(
+                        "finance-backup-{}.db",
+                        Local::now().format("%Y%m%d-%H%M%S")
+                    ))
+                    .add_filter("SQLite DB", &["db"])
+                    .save_file()
+                {
+                    match self.db.backup_to(&path) {
+                        Ok(()) => self.status = format!("Database backed up to {}.", path.display()),
+                        Err(e) => self.status = format!("Backup failed: {e}"),
                     }
                 }
             }
@@ -671,48 +930,40 @@ impl App {
         let cards = row![
             Self::stat_box("Total Balance", format_idr(self.total_balance), XP_TEXT),
             Self::stat_box(
-                "Income (This Month)",
+                "Income (Period)",
                 format_idr(self.summary.income),
                 XP_SUCCESS
             ),
             Self::stat_box(
-                "Expense (This Month)",
+                "Expense (Period)",
                 format_idr(self.summary.expense),
                 XP_DANGER
             ),
-            Self::stat_box(
-                "Net (This Month)",
-                format_idr(self.summary.net()),
-                XP_TEXT
-            ),
+            Self::stat_box("Net (Period)", format_idr(self.summary.net()), XP_TEXT),
         ]
         .spacing(8);
 
         let recent = column(
             std::iter::once(section_header("Recent Transactions").into()).chain(
                 self.transactions.iter().take(8).map(|t| {
-                    label_text(format!(
-                        "{} | {} | {} | {} | {}",
-                        t.date,
-                        t.kind,
-                        t.account_name,
-                        t.category_name,
-                        format_idr(t.amount)
-                    ))
-                    .into()
+                    label_text(t.list_label()).into()
                 }),
             ),
         )
         .spacing(4);
 
+        let chart_data = if self.monthly.len() > 6 {
+            self.monthly[self.monthly.len() - 6..].to_vec()
+        } else {
+            self.monthly.clone()
+        };
+
         let chart = container(
             column![
-                section_header("Last 6 Months"),
-                BarChart {
-                    data: self.monthly.clone()
-                }
-                .into_element()
-                .map(|_| Message::Refresh),
+                section_header("Income vs Expense"),
+                BarChart { data: chart_data }
+                    .into_element()
+                    .map(|_| Message::Refresh),
             ]
             .spacing(6),
         )
@@ -723,7 +974,10 @@ impl App {
         scrollable(
             container(
                 column![
-                    section_header(format!("Dashboard — {}", current_year_month())),
+                    section_header(format!(
+                        "Dashboard — {}",
+                        self.report_period.label()
+                    )),
                     cards,
                     chart,
                     container(recent).padding(8).style(white_panel).width(Fill),
@@ -755,17 +1009,19 @@ impl App {
         let kind_filter_cats: Vec<Category> = self
             .categories
             .iter()
-            .filter(|c| match self.tx_kind {
-                TxKind::Income => c.kind == CategoryKind::Income,
-                TxKind::Expense => c.kind == CategoryKind::Expense,
-                TxKind::Transfer => true,
-            })
+            .filter(|c| self.tx_kind.matches_category_kind(c.kind))
             .cloned()
             .collect();
 
+        let form_title = if self.editing_tx.is_some() {
+            format!("Edit Transaction #{}", self.editing_tx.unwrap())
+        } else {
+            "Add Transaction".into()
+        };
+
         let form = container(
             column![
-                section_header("Add Transaction"),
+                section_header(form_title),
                 row![
                     field(
                         "Type",
@@ -828,10 +1084,24 @@ impl App {
                     ),
                     column![
                         label_text(" "),
-                        button(text("Add").size(13))
+                        row![
+                            button(
+                                text(if self.editing_tx.is_some() {
+                                    "Update"
+                                } else {
+                                    "Add"
+                                })
+                                .size(13)
+                            )
                             .padding([6, 16])
                             .style(xp_button)
-                            .on_press(Message::AddTransaction),
+                            .on_press(Message::SaveTransaction),
+                            button(text("Cancel").size(13))
+                                .padding([6, 12])
+                                .style(xp_button)
+                                .on_press(Message::CancelEditTransaction),
+                        ]
+                        .spacing(4),
                     ]
                     .spacing(2),
                 ]
@@ -844,35 +1114,111 @@ impl App {
         .style(white_panel)
         .width(Fill);
 
+        let filters = container(
+            column![
+                section_header(format!(
+                    "Search / Filter ({})",
+                    self.active_filter.summary_label()
+                )),
+                row![
+                    field(
+                        "From",
+                        text_input("YYYY-MM-DD", &self.filter_from)
+                            .on_input(Message::FilterFromChanged)
+                            .style(xp_input)
+                            .width(110),
+                    ),
+                    field(
+                        "To",
+                        text_input("YYYY-MM-DD", &self.filter_to)
+                            .on_input(Message::FilterToChanged)
+                            .style(xp_input)
+                            .width(110),
+                    ),
+                    field(
+                        "Kind",
+                        pick_list(
+                            KindFilter::ALL,
+                            Some(self.filter_kind),
+                            Message::FilterKindSelected
+                        )
+                        .width(120),
+                    ),
+                    field(
+                        "Account",
+                        pick_list(
+                            self.account_filter_options(),
+                            self.filter_account.clone(),
+                            Message::FilterAccountSelected
+                        )
+                        .width(140),
+                    ),
+                    field(
+                        "Category",
+                        pick_list(
+                            self.category_filter_options(),
+                            self.filter_category.clone(),
+                            Message::FilterCategorySelected
+                        )
+                        .width(160),
+                    ),
+                    field(
+                        "Note contains",
+                        text_input("keyword", &self.filter_note)
+                            .on_input(Message::FilterNoteChanged)
+                            .style(xp_input)
+                            .width(140),
+                    ),
+                    column![
+                        label_text(" "),
+                        row![
+                            button(text("Apply").size(12))
+                                .padding([6, 12])
+                                .style(xp_button)
+                                .on_press(Message::ApplyFilter),
+                            button(text("Clear").size(12))
+                                .padding([6, 12])
+                                .style(xp_button)
+                                .on_press(Message::ClearFilter),
+                        ]
+                        .spacing(4),
+                    ]
+                    .spacing(2),
+                ]
+                .spacing(6)
+                .align_y(Alignment::End),
+            ]
+            .spacing(6),
+        )
+        .padding(10)
+        .style(white_panel)
+        .width(Fill);
+
         let list = container(
             column(
-                std::iter::once(section_header("All Transactions").into()).chain(
-                    self.transactions.iter().map(|t| {
-                        row![
-                            label_text(format!(
-                                "{}  {}  {} → {}  {}  {}",
-                                t.date,
-                                t.kind,
-                                t.account_name,
-                                t.category_name,
-                                format_idr(t.amount),
-                                if t.note.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("({})", t.note)
-                                }
-                            ))
-                            .width(Fill),
-                            button(text("Delete").size(11))
-                                .padding([3, 8])
-                                .style(xp_button)
-                                .on_press(Message::DeleteTransaction(t.id)),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                        .into()
-                    }),
-                ),
+                std::iter::once(
+                    section_header(format!(
+                        "Transactions ({})",
+                        self.transactions.len()
+                    ))
+                    .into(),
+                )
+                .chain(self.transactions.iter().map(|t| {
+                    row![
+                        label_text(t.list_label()).width(Fill),
+                        button(text("Edit").size(11))
+                            .padding([3, 8])
+                            .style(xp_button)
+                            .on_press(Message::EditTransaction(t.id)),
+                        button(text("Delete").size(11))
+                            .padding([3, 8])
+                            .style(xp_button)
+                            .on_press(Message::DeleteTransaction(t.id)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into()
+                })),
             )
             .spacing(4),
         )
@@ -880,11 +1226,9 @@ impl App {
         .style(inset_panel)
         .width(Fill);
 
-        scrollable(
-            column![form, list].spacing(10).padding(10),
-        )
-        .height(Fill)
-        .into()
+        scrollable(column![form, filters, list].spacing(10).padding(10))
+            .height(Fill)
+            .into()
     }
 
     fn view_accounts(&self) -> Element<'_, Message> {
@@ -1129,12 +1473,8 @@ impl App {
                     section_header(format!("Budgets — {}", self.budget_month)).into(),
                 )
                 .chain(self.budgets.iter().map(|b| {
-                    let pct = if b.limit_amount > 0 {
-                        (b.spent as f64 / b.limit_amount as f64 * 100.0).min(999.0)
-                    } else {
-                        0.0
-                    };
-                    let over = b.spent > b.limit_amount;
+                    let pct = finance_manager::util::budget_percent(b.spent, b.limit_amount);
+                    let over = b.is_over();
                     row![
                         label_text(format!(
                             "{}  Spent {} / {}  ({:.0}%){}",
@@ -1296,17 +1636,77 @@ impl App {
     }
 
     fn view_reports(&self) -> Element<'_, Message> {
-        let cat_lines = column(
-            std::iter::once(section_header("Expenses by Category (This Month)").into())
-                .chain(self.by_category.iter().map(|c| {
+        let period_form = container(
+            column![
+                section_header("Report Period"),
+                row![
+                    field(
+                        "From",
+                        text_input("YYYY-MM-DD", &self.report_from)
+                            .on_input(Message::ReportFromChanged)
+                            .style(xp_input)
+                            .width(120),
+                    ),
+                    field(
+                        "To",
+                        text_input("YYYY-MM-DD", &self.report_to)
+                            .on_input(Message::ReportToChanged)
+                            .style(xp_input)
+                            .width(120),
+                    ),
+                    column![
+                        label_text(" "),
+                        row![
+                            button(text("Apply").size(12))
+                                .padding([6, 12])
+                                .style(xp_button)
+                                .on_press(Message::ApplyReportPeriod),
+                            button(text("This Month").size(12))
+                                .padding([6, 12])
+                                .style(xp_button)
+                                .on_press(Message::ResetReportPeriod),
+                        ]
+                        .spacing(4),
+                    ]
+                    .spacing(2),
+                ]
+                .spacing(8)
+                .align_y(Alignment::End),
+            ]
+            .spacing(6),
+        )
+        .padding(10)
+        .style(white_panel)
+        .width(Fill);
+
+        let cat_expense = column(
+            std::iter::once(section_header("Expenses by Category").into()).chain(
+                self.by_category.iter().map(|c| {
                     label_text(format!("{} — {}", c.name, format_idr(c.amount))).into()
-                })),
+                }),
+            ),
         )
         .spacing(4);
 
+        let cat_income = column(
+            std::iter::once(section_header("Income by Category").into()).chain(
+                self.income_by_category.iter().map(|c| {
+                    label_text(format!("{} — {}", c.name, format_idr(c.amount))).into()
+                }),
+            ),
+        )
+        .spacing(4);
+
+        let chart_data = if self.monthly.len() > 12 {
+            self.monthly[self.monthly.len() - 12..].to_vec()
+        } else {
+            self.monthly.clone()
+        };
+
         scrollable(
             column![
-                section_header(format!("Reports — {}", current_year_month())),
+                section_header(format!("Reports — {}", self.report_period.label())),
+                period_form,
                 container(
                     column![
                         label_text(format!("Income:  {}", format_idr(self.summary.income))),
@@ -1324,22 +1724,27 @@ impl App {
                 .width(Fill),
                 container(
                     column![
-                        section_header("Income vs Expense (6 Months)"),
-                        BarChart {
-                            data: self.monthly.clone()
-                        }
-                        .into_element()
-                        .map(|_| Message::Refresh),
+                        section_header("Income vs Expense"),
+                        BarChart { data: chart_data }
+                            .into_element()
+                            .map(|_| Message::Refresh),
                     ]
                     .spacing(6),
                 )
                 .padding(10)
                 .style(white_panel)
                 .width(Fill),
-                container(cat_lines)
-                    .padding(10)
-                    .style(inset_panel)
-                    .width(Fill),
+                row![
+                    container(cat_income)
+                        .padding(10)
+                        .style(inset_panel)
+                        .width(Fill),
+                    container(cat_expense)
+                        .padding(10)
+                        .style(inset_panel)
+                        .width(Fill),
+                ]
+                .spacing(8),
             ]
             .spacing(10)
             .padding(10),
@@ -1353,23 +1758,56 @@ impl App {
             column![
                 section_header("Export Data"),
                 label_text(
-                    "Export all transactions to CSV, or generate a monthly PDF summary report.",
+                    "Export all data, or limit CSV/PDF to a date range. PDF reports paginate automatically.",
                 ),
-                Space::new().height(12),
+                Space::new().height(8),
                 row![
-                    button(text("Export Transactions (CSV)").size(13))
+                    field(
+                        "From",
+                        text_input("YYYY-MM-DD", &self.export_from)
+                            .on_input(Message::ExportFromChanged)
+                            .style(xp_input)
+                            .width(120),
+                    ),
+                    field(
+                        "To",
+                        text_input("YYYY-MM-DD", &self.export_to)
+                            .on_input(Message::ExportToChanged)
+                            .style(xp_input)
+                            .width(120),
+                    ),
+                ]
+                .spacing(8),
+                Space::new().height(8),
+                row![
+                    button(text("Export All CSV").size(13))
                         .padding([8, 16])
                         .style(xp_button)
                         .on_press(Message::ExportCsv),
-                    button(text("Export Monthly Report (PDF)").size(13))
+                    button(text("Export Period CSV").size(13))
+                        .padding([8, 16])
+                        .style(xp_button)
+                        .on_press(Message::ExportCsvFiltered),
+                    button(text("Export Month PDF").size(13))
                         .padding([8, 16])
                         .style(xp_button)
                         .on_press(Message::ExportPdf),
+                    button(text("Export Period PDF").size(13))
+                        .padding([8, 16])
+                        .style(xp_button)
+                        .on_press(Message::ExportPdfPeriod),
                 ]
                 .spacing(10),
+                Space::new().height(12),
+                button(text("Backup Database (.db)").size(13))
+                    .padding([8, 16])
+                    .style(xp_button)
+                    .on_press(Message::BackupDatabase),
                 Space::new().height(16),
+                label_text(format!("Database: {}", self.db.path_display())),
                 label_text(format!(
-                    "Database location is under your OS app data folder (FinanceManager)."
+                    "Schema version: {}",
+                    self.db.schema_version().unwrap_or(0)
                 )),
             ]
             .spacing(6),
